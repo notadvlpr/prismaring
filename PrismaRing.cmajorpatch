@@ -1,0 +1,16 @@
+{
+    "CmajorVersion": 1,
+    "ID": "com.dsp.prismaring",
+    "version": "1.0.0",
+    "name": "PrismaRing",
+    "description": "Dual-mode Anti-All-Pass & Negative Group Delay Spectral Pre-Ringer",
+    "category": "effect",
+    "manufacturer": "DSP Engineering",
+    "isInstrument": false,
+    "source": "PrismaRing.cmajor",
+    "view": {
+        "src": "index.js",
+        "width": 760,
+        "height": 440
+    }
+}

@@ -1,0 +1,651 @@
+namespace PreRingerDSP
+{
+    const float PI = 3.14159265358979323846f;
+    const float TWO_PI = 6.28318530717958647692f;
+    const float LN2 = 0.69314718055994530942f;
+    const float INV_LN2 = 1.44269504088896340736f;
+    const int FFT_SIZE = 8192;
+    const int HALF_FFT = 4096;
+    const int HOP_SIZE = 2048;
+    const int FFT_BITS = 13;
+    const int MAX_STAGES = 128;
+
+    float clampf(float v, float lo, float hi)
+    {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    int clampi(int v, int lo, int hi)
+    {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    float exp2f(float x)
+    {
+        return exp(x * LN2);
+    }
+
+    float log2f(float x)
+    {
+        return log(x) * INV_LN2;
+    }
+}
+
+// ============================================================================
+// Top-Level Audio Graph
+// ============================================================================
+graph PreRinger [[ main ]]
+{
+    input stream float<2> in;
+    output stream float<2> out;
+
+    input event int mode [[ name: "Mode", min: 0, max: 1, init: 0, text: "Anti-APF|Spectral" ]];
+    input event float cutoff [[ name: "Cutoff", min: 20.0f, max: 20000.0f, init: 90.0f, unit: "Hz" ]];
+    input event float amount [[ name: "Amount", min: 0.0f, max: 1.0f, init: 0.6f ]];
+    input event float spread [[ name: "Spread", min: 0.0f, max: 1.0f, init: 0.25f ]];
+    input event float stereoOffset [[ name: "Stereo Offset", min: -1.0f, max: 1.0f, init: 0.0f ]];
+    input event float symmetry [[ name: "Symmetry", min: -1.0f, max: 1.0f, init: -1.0f ]];
+    input event float mix [[ name: "Mix", min: 0.0f, max: 1.0f, init: 1.0f ]];
+
+    node allPass = AllPassStackProcessor;
+    node spectral = SpectralFFTProcessor;
+    node dryDelay = DelayLine8192;
+    node mixer = PreRingerMixer;
+
+    connection
+    {
+        mode -> mixer.mode;
+        cutoff -> allPass.cutoff, spectral.cutoff;
+        amount -> allPass.amount, spectral.amount;
+        spread -> allPass.spread, spectral.spread;
+        stereoOffset -> allPass.stereoOffset, spectral.stereoOffset;
+        symmetry -> allPass.symmetry, spectral.symmetry;
+        mix -> mixer.mix;
+
+        in -> allPass.in;
+        in -> spectral.in;
+        in -> dryDelay.in;
+
+        allPass.out -> mixer.mode1In;
+        spectral.out -> mixer.mode2In;
+        dryDelay.out -> mixer.dryIn;
+
+        mixer.out -> out;
+    }
+}
+
+// ============================================================================
+// Fixed 8192-Sample Latency Alignment Delay Line
+// ============================================================================
+processor DelayLine8192 [[ latency: 8192 ]]
+{
+    input stream float<2> in;
+    output stream float<2> out;
+
+    float<2>[PreRingerDSP::FFT_SIZE] buffer;
+    wrap<PreRingerDSP::FFT_SIZE> pos = 0;
+
+    void main()
+    {
+        loop
+        {
+            float<2> delayed = buffer[pos];
+            buffer[pos] = in;
+            out <- delayed;
+            pos++;
+            advance();
+        }
+    }
+}
+
+// ============================================================================
+// Mode 0: Time-Reversed OLA 2nd-Order RBJ Biquad All-Pass Cascade (Up to 128 Stages)
+// ============================================================================
+processor AllPassStackProcessor [[ latency: 8192 ]]
+{
+    input stream float<2> in;
+    output stream float<2> out;
+
+    input event float cutoff;
+    input event float amount;
+    input event float spread;
+    input event float stereoOffset;
+    input event float symmetry;
+
+    float targetCutoff = 90.0f;
+    float targetAmount = 0.6f;
+    float targetSpread = 0.25f;
+    float targetStereo = 0.0f;
+    float targetSymmetry = -1.0f;
+
+    float smoothCutoff = 90.0f;
+    float smoothAmount = 0.6f;
+    float smoothSpread = 0.25f;
+    float smoothStereo = 0.0f;
+    float smoothSymmetry = -1.0f;
+    float smoothAlpha = 0.002f;
+
+    float<2>[PreRingerDSP::MAX_STAGES] b0;
+    float<2>[PreRingerDSP::MAX_STAGES] b1;
+    float<2>[PreRingerDSP::MAX_STAGES] z1;
+    float<2>[PreRingerDSP::MAX_STAGES] z2;
+
+    int cachedNActive = 77;
+    int cachedNCompute = 78;
+    float cachedFrac = 0.2f;
+
+    float<2>[PreRingerDSP::FFT_SIZE] inputRing;
+    float<2>[PreRingerDSP::FFT_SIZE] outputRing;
+    wrap<PreRingerDSP::FFT_SIZE> writePos = 0;
+    wrap<PreRingerDSP::FFT_SIZE> readPos = 0;
+    int hopCounter = 0;
+
+    float[PreRingerDSP::FFT_SIZE] hannWindow;
+    float<2>[PreRingerDSP::FFT_SIZE] windowedIn;
+    float<2>[PreRingerDSP::FFT_SIZE] preFrame;
+    float<2>[PreRingerDSP::FFT_SIZE] postFrame;
+
+    event cutoff (float v)       { targetCutoff = PreRingerDSP::clampf(v, 20.0f, 20000.0f); }
+    event amount (float v)       { targetAmount = PreRingerDSP::clampf(v, 0.0f, 1.0f); }
+    event spread (float v)       { targetSpread = PreRingerDSP::clampf(v, 0.0f, 1.0f); }
+    event stereoOffset (float v) { targetStereo = PreRingerDSP::clampf(v, -1.0f, 1.0f); }
+    event symmetry (float v)     { targetSymmetry = PreRingerDSP::clampf(v, -1.0f, 1.0f); }
+
+    void init()
+    {
+        float sr = float(processor.frequency);
+        if (sr <= 0.0f)
+            sr = 48000.0f;
+
+        smoothAlpha = 1.0f - exp(-1.0f / (0.010f * sr));
+
+        // Periodic Hann window for 75% overlap COLA framing
+        for (int n = 0; n < PreRingerDSP::FFT_SIZE; ++n)
+            hannWindow[n] = 0.5f * (1.0f - cos(PreRingerDSP::TWO_PI * float(n) / float(PreRingerDSP::FFT_SIZE)));
+
+        updateCoefficients(sr);
+    }
+
+    void updateCoefficients(float sr)
+    {
+        float exactStages = smoothAmount * 127.0f + 1.0f;
+        int nActive = PreRingerDSP::clampi(int(exactStages), 1, PreRingerDSP::MAX_STAGES);
+        float frac = exactStages - float(nActive);
+        int nCompute = (frac > 0.0001f && nActive < PreRingerDSP::MAX_STAGES) ? (nActive + 1) : nActive;
+
+        float fcL = smoothCutoff * PreRingerDSP::exp2f(-0.5f * smoothStereo);
+        float fcR = smoothCutoff * PreRingerDSP::exp2f( 0.5f * smoothStereo);
+
+        float q = 0.707f + smoothSpread * 2.5f;
+        float invTwoQ = 0.5f / q;
+        float maxFreq = 0.48f * sr;
+        float denom = (nCompute > 1) ? float(nCompute - 1) : 1.0f;
+
+        for (int i = 0; i < nCompute; ++i)
+        {
+            float ui = (nCompute > 1) ? (float(i) / denom - 0.5f) : 0.0f;
+            float spreadMult = PreRingerDSP::exp2f(ui * smoothSpread * 2.0f);
+
+            float fL = PreRingerDSP::clampf(fcL * spreadMult, 20.0f, maxFreq);
+            float fR = PreRingerDSP::clampf(fcR * spreadMult, 20.0f, maxFreq);
+
+            float w0L = PreRingerDSP::TWO_PI * fL / sr;
+            float w0R = PreRingerDSP::TWO_PI * fR / sr;
+
+            float alphaL = sin(w0L) * invTwoQ;
+            float alphaR = sin(w0R) * invTwoQ;
+
+            float invA0L = 1.0f / (1.0f + alphaL);
+            float invA0R = 1.0f / (1.0f + alphaR);
+
+            float b0L = (1.0f - alphaL) * invA0L;
+            float b0R = (1.0f - alphaR) * invA0R;
+
+            float b1L = (-2.0f * cos(w0L)) * invA0L;
+            float b1R = (-2.0f * cos(w0R)) * invA0R;
+
+            b0[i] = float<2>(b0L, b0R);
+            b1[i] = float<2>(b1L, b1R);
+        }
+
+        cachedNActive = nActive;
+        cachedNCompute = nCompute;
+        cachedFrac = frac;
+    }
+
+    void resetStates()
+    {
+        for (int i = 0; i < cachedNCompute; ++i)
+        {
+            z1[i] = float<2>(0.0f, 0.0f);
+            z2[i] = float<2>(0.0f, 0.0f);
+        }
+    }
+
+    float<2> processSampleCascade(float<2> xIn, float<2> antiDenormal)
+    {
+        float<2> x = xIn;
+
+        for (int i = 0; i < cachedNActive; ++i)
+        {
+            float<2> y = b0[i] * x + z1[i];
+            z1[i] = b1[i] * (x - y) + z2[i] + antiDenormal;
+            z2[i] = x - b0[i] * y;
+            x = y;
+        }
+
+        float<2> yOut = x;
+
+        if (cachedNCompute > cachedNActive)
+        {
+            int lastIdx = cachedNActive;
+            float<2> yNext = b0[lastIdx] * x + z1[lastIdx];
+            z1[lastIdx] = b1[lastIdx] * (x - yNext) + z2[lastIdx] + antiDenormal;
+            z2[lastIdx] = x - b0[lastIdx] * yNext;
+            yOut = x + cachedFrac * (yNext - x);
+        }
+
+        return yOut;
+    }
+
+    void processFrame(float sr)
+    {
+        updateCoefficients(sr);
+
+        float<2> antiDenormal = float<2>(1e-25f, -1e-25f);
+        float wPre = 0.5f * (1.0f - smoothSymmetry);
+        float wPost = 0.5f * (1.0f + smoothSymmetry);
+        bool runPre = (smoothSymmetry < 0.999f);
+        bool runPost = (smoothSymmetry > -0.999f);
+
+        // 1. Windowed analysis frame extraction from circular input buffer
+        for (int n = 0; n < PreRingerDSP::FFT_SIZE; ++n)
+        {
+            wrap<PreRingerDSP::FFT_SIZE> inIdx = wrap<PreRingerDSP::FFT_SIZE>(int(writePos) + n);
+            windowedIn[n] = inputRing[inIdx] * hannWindow[n];
+        }
+
+        // 2. Pre-Ring Pass (Backward: n = N - 1 down to 0)
+        if (runPre)
+        {
+            resetStates();
+            for (int n = PreRingerDSP::FFT_SIZE - 1; n >= 0; --n)
+                preFrame[n] = processSampleCascade(windowedIn[n], antiDenormal);
+        }
+
+        // 3. Post-Ring Pass (Forward: n = 0 to N - 1, computed only when symmetry > -0.999)
+        if (runPost)
+        {
+            resetStates();
+            for (int n = 0; n < PreRingerDSP::FFT_SIZE; ++n)
+                postFrame[n] = processSampleCascade(windowedIn[n], antiDenormal);
+        }
+
+        // 4. Symmetry Blend & COLA OLA Accumulation (75% overlap Hann sum(w^2) = 3/2 -> scale = 2/3)
+        float olaScale = 2.0f / 3.0f;
+        for (int n = 0; n < PreRingerDSP::FFT_SIZE; ++n)
+        {
+            float<2> blended = float<2>(0.0f, 0.0f);
+            if (runPre)
+                blended += wPre * preFrame[n];
+            if (runPost)
+                blended += wPost * postFrame[n];
+
+            float<2> yFrame = blended * (hannWindow[n] * olaScale);
+            wrap<PreRingerDSP::FFT_SIZE> outIdx = wrap<PreRingerDSP::FFT_SIZE>(int(readPos) + n);
+            outputRing[outIdx] += yFrame;
+        }
+    }
+
+    void main()
+    {
+        float sr = float(processor.frequency);
+        if (sr <= 0.0f)
+            sr = 48000.0f;
+
+        loop
+        {
+            smoothCutoff += smoothAlpha * (targetCutoff - smoothCutoff);
+            smoothAmount += smoothAlpha * (targetAmount - smoothAmount);
+            smoothSpread += smoothAlpha * (targetSpread - smoothSpread);
+            smoothStereo += smoothAlpha * (targetStereo - smoothStereo);
+            smoothSymmetry += smoothAlpha * (targetSymmetry - smoothSymmetry);
+
+            inputRing[writePos] = in;
+            float<2> y = outputRing[readPos];
+            outputRing[readPos] = float<2>(0.0f, 0.0f);
+
+            writePos++;
+            readPos++;
+            hopCounter++;
+
+            if (hopCounter >= PreRingerDSP::HOP_SIZE)
+            {
+                hopCounter = 0;
+                processFrame(sr);
+            }
+
+            out <- y;
+            advance();
+        }
+    }
+}
+
+// ============================================================================
+// Mode 1: Negative-Group-Delay STFT Spectral Pre-Ringer (Radix-2 FFT/IFFT)
+// ============================================================================
+processor SpectralFFTProcessor [[ latency: 8192 ]]
+{
+    input stream float<2> in;
+    output stream float<2> out;
+
+    input event float cutoff;
+    input event float amount;
+    input event float spread;
+    input event float stereoOffset;
+    input event float symmetry;
+
+    float targetCutoff = 90.0f;
+    float targetAmount = 0.6f;
+    float targetSpread = 0.25f;
+    float targetStereo = 0.0f;
+    float targetSymmetry = -1.0f;
+
+    float smoothCutoff = 90.0f;
+    float smoothAmount = 0.6f;
+    float smoothSpread = 0.25f;
+    float smoothStereo = 0.0f;
+    float smoothSymmetry = -1.0f;
+    float smoothAlpha = 0.002f;
+
+    float<2>[PreRingerDSP::FFT_SIZE] inputRing;
+    float<2>[PreRingerDSP::FFT_SIZE] outputRing;
+    wrap<PreRingerDSP::FFT_SIZE> writePos = 0;
+    wrap<PreRingerDSP::FFT_SIZE> readPos = 0;
+    int hopCounter = 0;
+
+    float[PreRingerDSP::FFT_SIZE] hannWindow;
+    float[PreRingerDSP::HALF_FFT] twiddleCos;
+    float[PreRingerDSP::HALF_FFT] twiddleSin;
+    int[PreRingerDSP::FFT_SIZE] bitRev;
+
+    float[PreRingerDSP::FFT_SIZE] fftRe;
+    float[PreRingerDSP::FFT_SIZE] fftIm;
+
+    event cutoff (float v)       { targetCutoff = PreRingerDSP::clampf(v, 20.0f, 20000.0f); }
+    event amount (float v)       { targetAmount = PreRingerDSP::clampf(v, 0.0f, 1.0f); }
+    event spread (float v)       { targetSpread = PreRingerDSP::clampf(v, 0.0f, 1.0f); }
+    event stereoOffset (float v) { targetStereo = PreRingerDSP::clampf(v, -1.0f, 1.0f); }
+    event symmetry (float v)     { targetSymmetry = PreRingerDSP::clampf(v, -1.0f, 1.0f); }
+
+    void init()
+    {
+        float sr = float(processor.frequency);
+        if (sr <= 0.0f)
+            sr = 48000.0f;
+
+        smoothAlpha = 1.0f - exp(-1.0f / (0.010f * sr));
+
+        // Periodic Hann window
+        for (int n = 0; n < PreRingerDSP::FFT_SIZE; ++n)
+            hannWindow[n] = 0.5f * (1.0f - cos(PreRingerDSP::TWO_PI * float(n) / float(PreRingerDSP::FFT_SIZE)));
+
+        // Twiddle factors
+        for (int k = 0; k < PreRingerDSP::HALF_FFT; ++k)
+        {
+            float angle = PreRingerDSP::TWO_PI * float(k) / float(PreRingerDSP::FFT_SIZE);
+            twiddleCos[k] = cos(angle);
+            twiddleSin[k] = sin(angle);
+        }
+
+        // Bit-reversal permutation table
+        for (int i = 0; i < PreRingerDSP::FFT_SIZE; ++i)
+        {
+            int rev = 0;
+            int x = i;
+            for (int b = 0; b < PreRingerDSP::FFT_BITS; ++b)
+            {
+                rev = (rev << 1) | (x & 1);
+                x = x >> 1;
+            }
+            bitRev[i] = rev;
+        }
+    }
+
+    void runFFT(bool inverse)
+    {
+        for (int i = 0; i < PreRingerDSP::FFT_SIZE; ++i)
+        {
+            int j = bitRev[i];
+            if (i < j)
+            {
+                float tmpRe = fftRe[i];
+                float tmpIm = fftIm[i];
+                fftRe[i] = fftRe[j];
+                fftIm[i] = fftIm[j];
+                fftRe[j] = tmpRe;
+                fftIm[j] = tmpIm;
+            }
+        }
+
+        for (int s = 1; s <= PreRingerDSP::FFT_BITS; ++s)
+        {
+            int halfSize = 1 << (s - 1);
+            int fullSize = halfSize << 1;
+            int step = PreRingerDSP::FFT_SIZE / fullSize;
+
+            for (int blockStart = 0; blockStart < PreRingerDSP::FFT_SIZE; blockStart += fullSize)
+            {
+                for (int k = 0; k < halfSize; ++k)
+                {
+                    int twIdx = k * step;
+                    float wRe = twiddleCos[twIdx];
+                    float wIm = inverse ? twiddleSin[twIdx] : -twiddleSin[twIdx];
+
+                    int evenIdx = blockStart + k;
+                    int oddIdx = evenIdx + halfSize;
+
+                    float oRe = fftRe[oddIdx];
+                    float oIm = fftIm[oddIdx];
+
+                    float tRe = wRe * oRe - wIm * oIm;
+                    float tIm = wRe * oIm + wIm * oRe;
+
+                    float eRe = fftRe[evenIdx];
+                    float eIm = fftIm[evenIdx];
+
+                    fftRe[evenIdx] = eRe + tRe;
+                    fftIm[evenIdx] = eIm + tIm;
+                    fftRe[oddIdx]  = eRe - tRe;
+                    fftIm[oddIdx]  = eIm - tIm;
+                }
+            }
+        }
+    }
+
+    void processFrame(float sr)
+    {
+        float width = 0.08f + smoothSpread * 1.92f;
+        float halfPhiMax = 0.5f * smoothAmount * 16.0f * PreRingerDSP::PI;
+        float binFreqStep = sr / float(PreRingerDSP::FFT_SIZE);
+        float olaScale = 2.0f / (3.0f * float(PreRingerDSP::FFT_SIZE));
+        float wPre = 0.5f * (1.0f - smoothSymmetry);
+        float wPost = 0.5f * (1.0f + smoothSymmetry);
+
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            // 1. Windowed analysis frame extraction from circular input buffer
+            for (int n = 0; n < PreRingerDSP::FFT_SIZE; ++n)
+            {
+                wrap<PreRingerDSP::FFT_SIZE> inIdx = wrap<PreRingerDSP::FFT_SIZE>(int(writePos) + n);
+                float<2> s = inputRing[inIdx];
+                fftRe[n] = s[ch] * hannWindow[n];
+                fftIm[n] = 0.0f;
+            }
+
+            // 2. Forward Radix-2 FFT
+            runFFT(false);
+
+            // 3. Negative Group Delay S-curve phase rotation + Anti-Wrap Clamping
+            float fcCh = (ch == 0)
+                ? (smoothCutoff * PreRingerDSP::exp2f(-0.5f * smoothStereo))
+                : (smoothCutoff * PreRingerDSP::exp2f( 0.5f * smoothStereo));
+
+            // Compute maximum discrete adjacent-bin step for unit halfPhiMax = 1.0
+            // Enforce max_k |dPhi[k+1] - dPhi[k]| / (2*pi / N) <= 0.45 * N  <=>  max step <= 0.90 * pi
+            float unitMaxStep = 0.0f;
+            float prevTh = tanh(PreRingerDSP::log2f(binFreqStep / fcCh) / width);
+            for (int k = 1; k < PreRingerDSP::HALF_FFT - 1; ++k)
+            {
+                float fkNext = float(k + 1) * binFreqStep;
+                float curTh = tanh(PreRingerDSP::log2f(fkNext / fcCh) / width);
+                float step = abs(curTh - prevTh);
+                if (step > unitMaxStep)
+                    unitMaxStep = step;
+                prevTh = curTh;
+            }
+
+            float clampedHalfPhiMax = halfPhiMax;
+            if (unitMaxStep > 1e-7f)
+            {
+                float maxAllowedHalfPhi = (0.45f * PreRingerDSP::TWO_PI) / unitMaxStep;
+                if (clampedHalfPhiMax > maxAllowedHalfPhi)
+                    clampedHalfPhiMax = maxAllowedHalfPhi;
+            }
+
+            fftIm[0] = 0.0f;
+            fftIm[PreRingerDSP::HALF_FFT] = 0.0f;
+
+            for (int k = 1; k < PreRingerDSP::HALF_FFT; ++k)
+            {
+                float fk = float(k) * binFreqStep;
+                float dk = PreRingerDSP::log2f(fk / fcCh);
+                float dPhiPre = -clampedHalfPhiMax * tanh(dk / width);
+
+                // Direct complex blend of pre-ring (e^{+j*theta}) and post-ring (e^{-j*theta}):
+                // wPre * (cosT + j*sinT) + wPost * (cosT - j*sinT)
+                float theta = -dPhiPre;
+                float cosT = cos(theta);
+                float sinT = sin(theta);
+
+                float mRe = (wPre + wPost) * cosT;
+                float mIm = (wPre - wPost) * sinT;
+
+                float r = fftRe[k];
+                float m = fftIm[k];
+
+                float rotRe = r * mRe - m * mIm;
+                float rotIm = r * mIm + m * mRe;
+
+                fftRe[k] = rotRe;
+                fftIm[k] = rotIm;
+
+                // Enforce Hermitian symmetry on negative frequency bin
+                fftRe[PreRingerDSP::FFT_SIZE - k] = rotRe;
+                fftIm[PreRingerDSP::FFT_SIZE - k] = -rotIm;
+            }
+
+            // 4. Inverse Radix-2 FFT
+            runFFT(true);
+
+            // 5. Synthesis Hann window & COLA overlap-add accumulation
+            for (int n = 0; n < PreRingerDSP::FFT_SIZE; ++n)
+            {
+                float windowed = fftRe[n] * hannWindow[n] * olaScale;
+                wrap<PreRingerDSP::FFT_SIZE> outIdx = wrap<PreRingerDSP::FFT_SIZE>(int(readPos) + n);
+                float<2> cur = outputRing[outIdx];
+                if (ch == 0)
+                    outputRing[outIdx] = float<2>(cur[0] + windowed, cur[1]);
+                else
+                    outputRing[outIdx] = float<2>(cur[0], cur[1] + windowed);
+            }
+        }
+    }
+
+    void main()
+    {
+        float sr = float(processor.frequency);
+        if (sr <= 0.0f)
+            sr = 48000.0f;
+
+        loop
+        {
+            smoothCutoff += smoothAlpha * (targetCutoff - smoothCutoff);
+            smoothAmount += smoothAlpha * (targetAmount - smoothAmount);
+            smoothSpread += smoothAlpha * (targetSpread - smoothSpread);
+            smoothStereo += smoothAlpha * (targetStereo - smoothStereo);
+            smoothSymmetry += smoothAlpha * (targetSymmetry - smoothSymmetry);
+
+            inputRing[writePos] = in;
+            float<2> y = outputRing[readPos];
+            outputRing[readPos] = float<2>(0.0f, 0.0f);
+
+            writePos++;
+            readPos++;
+            hopCounter++;
+
+            if (hopCounter >= PreRingerDSP::HOP_SIZE)
+            {
+                hopCounter = 0;
+                processFrame(sr);
+            }
+
+            out <- y;
+            advance();
+        }
+    }
+}
+
+// ============================================================================
+// Clickless Mode Crossfader & Latency-Compensated Dry/Wet Mixer
+// ============================================================================
+processor PreRingerMixer
+{
+    input stream float<2> mode1In;
+    input stream float<2> mode2In;
+    input stream float<2> dryIn;
+    output stream float<2> out;
+
+    input event int mode;
+    input event float mix;
+
+    float targetMode = 0.0f;
+    float modeBlend = 0.0f;
+    float modeAlpha = 0.0014f;
+
+    float targetMix = 1.0f;
+    float smoothMix = 1.0f;
+    float mixAlpha = 0.002f;
+
+    event mode (int v)  { targetMode = (v > 0) ? 1.0f : 0.0f; }
+    event mix (float v) { targetMix = PreRingerDSP::clampf(v, 0.0f, 1.0f); }
+
+    void init()
+    {
+        float sr = float(processor.frequency);
+        if (sr <= 0.0f)
+            sr = 48000.0f;
+
+        modeAlpha = 1.0f - exp(-1.0f / (0.015f * sr));
+        mixAlpha  = 1.0f - exp(-1.0f / (0.010f * sr));
+    }
+
+    void main()
+    {
+        loop
+        {
+            modeBlend += modeAlpha * (targetMode - modeBlend);
+            smoothMix += mixAlpha * (targetMix - smoothMix);
+
+            float<2> m1 = mode1In;
+            float<2> m2 = mode2In;
+            float<2> dry = dryIn;
+
+            float<2> wet = m1 + modeBlend * (m2 - m1);
+            float<2> y = dry + smoothMix * (wet - dry);
+
+            out <- y;
+            advance();
+        }
+    }
+}
