@@ -14,7 +14,7 @@ It started as a super-disperser concept and grew to include heavy linear EQ styl
 
 * **Latency reporting:** Because this is shipped as a Cmajor patch inside a wrapper rather than a standalone compiled plugin, host latency compensation/reporting does not work here (less or non noticable on my other plugins as this one has a lot of latency).
 * **UI quirks:** The UI has some rough edges (including window/drag behavior shared across my Cmajor patches) that are intentionally unfixed in this quick release.
-* **The code is full of typical for AI weird terms, technobabble or general verbosity.
+* The code is full of typical for AI weird terms, technobabble or general verbosity.
 
 ## Roadmap
 
